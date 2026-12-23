@@ -1,13 +1,9 @@
 """Genera el Excel público con tipo de cambio digital y oficial."""
 from __future__ import annotations
 
-import csv
-import io
 import math
-import statistics
 import unicodedata
-from collections import defaultdict
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
 
@@ -16,8 +12,9 @@ import requests
 from openpyxl import load_workbook
 from openpyxl.styles import Font, PatternFill
 
-SOURCE_URL = "https://raw.githubusercontent.com/mauforonda/indicadores_dolar/main/dolar_sell.csv"
+SOURCE_URL = "https://api.dolarbluebolivia.click/v1/chart/export"
 BCB_URL = "https://www.bcb.gob.bo/tiposDeCambioHistorico/xls.php?anio={year}"
+DIGITAL_START = date(2024, 7, 1)
 BASE_DIR = Path(__file__).resolve().parent
 TEMPLATE_PATH = BASE_DIR / "template" / "tc hoy.xlsx"
 OUTPUT_PATH = BASE_DIR / "public" / "tipo_cambio_digital.xlsx"
@@ -66,20 +63,26 @@ def official_rates(years: set[int]) -> dict[date, float]:
     return {current_date: value for current_date, (_, value) in rates.items()}
 
 
-def fetch_daily_averages() -> list[tuple[datetime, float, int, datetime]]:
-    response = requests.get(SOURCE_URL, timeout=60)
+def fetch_daily_rates() -> list[tuple[datetime, float, int, datetime]]:
+    cutoff = date.today() - timedelta(days=1)
+    response = requests.get(
+        SOURCE_URL,
+        params={"from": DIGITAL_START.isoformat(), "to": cutoff.isoformat(), "format": "csv", "bucket": "1d"},
+        timeout=60,
+    )
     response.raise_for_status()
-    grouped: dict[str, list[tuple[float, datetime]]] = defaultdict(list)
-    for row in csv.DictReader(io.StringIO(response.text)):
-        timestamp = datetime.fromisoformat(row["timestamp"].replace("Z", "+00:00"))
-        value = float(row["vwap_sale"])
-        if value > 0:
-            # La fecha UTC coincide con la serie histórica del archivo base.
-            grouped[timestamp.date().isoformat()].append((value, timestamp))
-    return [(
-        datetime.fromisoformat(day), statistics.fmean(value for value, _ in values), len(values),
-        max(timestamp for _, timestamp in values).astimezone(timezone.utc).replace(tzinfo=None),
-    ) for day, values in sorted(grouped.items())]
+    table = pd.read_csv(BytesIO(response.content))
+    required = {"datetime", "blue_sell"}
+    if missing := required.difference(table.columns):
+        raise ValueError(f"CSV digital sin columnas: {', '.join(sorted(missing))}")
+    table["date"] = pd.to_datetime(table["datetime"], errors="coerce").dt.date
+    table["digital"] = pd.to_numeric(table["blue_sell"], errors="coerce")
+    table = table.dropna(subset=["date", "digital"]).query("digital > 0")
+    if table["date"].duplicated().any():
+        raise ValueError("CSV digital con fechas duplicadas")
+    updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    return [(datetime.combine(day, datetime.min.time()), float(value), 1, updated_at)
+            for day, value in table.sort_values("date")[["date", "digital"]].itertuples(index=False, name=None)]
 
 
 def build_workbook(rows: list[tuple[datetime, float, int, datetime]]) -> None:
@@ -88,8 +91,10 @@ def build_workbook(rows: list[tuple[datetime, float, int, datetime]]) -> None:
     if SHEET_NAME in workbook.sheetnames:
         del workbook[SHEET_NAME]
     sheet = workbook.create_sheet(SHEET_NAME, 0)
-    sheet.append(["Fecha (UTC)", "TC oficial BCB (compra)", "TC digital promedio", "Observaciones", "Prima digital (%)", "Ultima actualizacion (UTC)"])
-    last_official_rate: float | None = None
+    sheet.append(["Fecha", "TC oficial BCB (compra)", "TC digital (venta)", "Observaciones fuente", "Prima digital (%)", "Ultima actualizacion (UTC)"])
+    first_date = rows[0][0].date()
+    prior_dates = [published_date for published_date in official if published_date < first_date]
+    last_official_rate = official[max(prior_dates)] if prior_dates else None
     for current_date, digital, observations, updated_at in rows:
         published_rate = official.get(current_date.date())
         if published_rate is not None:
@@ -116,4 +121,4 @@ def build_workbook(rows: list[tuple[datetime, float, int, datetime]]) -> None:
 
 
 if __name__ == "__main__":
-    build_workbook(fetch_daily_averages())
+    build_workbook(fetch_daily_rates())

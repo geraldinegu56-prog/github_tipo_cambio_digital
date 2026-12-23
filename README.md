@@ -2,7 +2,7 @@
 
 Este repositorio genera cada día `public/tipo_cambio_digital.xlsx` con:
 
-- Tipo digital: promedio simple diario de `vwap_sale` de Mauforonda, agrupado por fecha UTC.
+- Tipo digital: cotización diaria de venta `blue_sell` de Dólar Blue Bolivia.
 - Tipo oficial: cotización de compra publicada por el Banco Central de Bolivia.
 
 Incluye además la prima porcentual del tipo digital respecto al oficial.
